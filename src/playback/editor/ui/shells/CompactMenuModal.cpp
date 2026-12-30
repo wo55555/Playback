@@ -16,8 +16,8 @@
 #include "imgui.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -250,8 +250,6 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse
         | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
 
-    bool innerDrawerClose = false;
-
     if (ImGui::Begin("##CompactMenuModal", nullptr, kModalFlags)) {
         float const  innerW     = ImGui::GetContentRegionAvail().x;
         float const  headerH    = (mSubpage == Subpage::Root) ? 56.0f * s : 72.0f * s;
@@ -263,7 +261,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
             // The selection drawer supplies its own header and close button.
             if (!closeMenu) {
                 panels.details.setActivePage(state::editor::InspectorPage::Selection);
-                panels.details.draw(ctx, DetailsPanel::ChromeMode::DrawerHeader, &innerDrawerClose);
+                panels.details.draw(ctx, DetailsPanel::ChromeMode::DrawerHeader, &closeMenu);
             }
         } else if (mSubpage == Subpage::Root) {
             std::string const title = "playback.refactorEditor.compact.menuTitle"_tr();
@@ -501,12 +499,11 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     ImGui::SameLine(0.0f, gap);
                     guideTile("guide-safe", "playback.refactorEditor.viewport.guideSafe"_tr(), next.safe);
                     ImGui::Dummy({0.0f, 8.0f * s});
-                    panels.details.draw(ctx, DetailsPanel::ChromeMode::CompactTabs, &innerDrawerClose);
+                    panels.details.draw(ctx, DetailsPanel::ChromeMode::TopTabs);
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
             } else if (mSubpage == Subpage::World) {
-                panels.details.setActivePage(state::editor::InspectorPage::World);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
                 if (ImGui::BeginChild(
                         "##CompactMenuWorldBody",
@@ -514,19 +511,11 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                         ImGuiChildFlags_None,
                         ImGuiWindowFlags_NoBackground
                     )) {
-                    panels.details.draw(ctx, DetailsPanel::ChromeMode::CompactTabs, &innerDrawerClose);
+                    panels.details.draw(ctx, DetailsPanel::ChromeMode::TopTabs);
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
             } else if (mSubpage == Subpage::Speed) {
-                static constexpr std::array<float, 5> kSpeeds{0.2f, 0.5f, 1.0f, 2.0f, 5.0f};
-                static_assert(std::ranges::includes(core::replay::PlaybackSpeeds, kSpeeds));
-                float const                           gap  = 10.0f * s;
-                float const                           btnW = std::max(
-                    1.0f,
-                    (innerW - gap * static_cast<float>(kSpeeds.size() - 1)) / static_cast<float>(kSpeeds.size())
-                );
-                float const btnH = 72.0f * s;
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
                 if (ImGui::BeginChild(
                         "##CompactMenuSpeedBody",
@@ -534,12 +523,19 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                         ImGuiChildFlags_None,
                         ImGuiWindowFlags_NoBackground
                     )) {
+                    constexpr std::size_t kColumns = 3;
+                    auto const            speeds   = core::replay::playbackSpeeds();
+                    float const           gap      = 10.0f * s;
+                    float const           btnH     = 72.0f * s;
+                    float const           gridW    = ImGui::GetContentRegionAvail().x;
+                    float const           btnW     = std::max(1.0f, (gridW - (kColumns - 1) * gap) / kColumns);
                     ImGui::Dummy({0.0f, 16.0f * s});
-                    for (std::size_t i = 0; i < kSpeeds.size(); ++i) {
-                        if (i > 0) {
-                            ImGui::SameLine(0.0f, gap);
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {gap, gap});
+                    for (std::size_t i = 0; i < speeds.size(); ++i) {
+                        if (i % kColumns != 0) {
+                            ImGui::SameLine();
                         }
-                        float const spd      = kSpeeds[i];
+                        float const spd      = speeds[i];
                         bool const  selected = std::abs(ctx.state.playbackSpeed - spd) < 0.001f;
                         std::string label    = formatSpeedLabel(spd);
                         ImGui::PushID(static_cast<int>(i));
@@ -573,6 +569,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                         );
                         ImGui::PopID();
                     }
+                    ImGui::PopStyleVar();
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
@@ -582,10 +579,6 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
     ImGui::End();
     ImGui::PopStyleColor(2);
     ImGui::PopStyleVar(3);
-
-    if (innerDrawerClose) {
-        closeMenu = true;
-    }
 
     if (closeMenu) {
         mSubpage = Subpage::Root;

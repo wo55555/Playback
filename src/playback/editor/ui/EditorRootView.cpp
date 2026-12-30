@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <utility>
 
 namespace playback::editor::ui {
@@ -1209,9 +1210,11 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
                   );
         float const next = stepUiScaleFactor(currentEffective, direction, core::ui::kUiScaleStepCoarse);
         ctx.dispatch(actions::SetUiScaleFactor{next});
-        char toast[64]{};
-        std::snprintf(toast, sizeof(toast), "UI Scale: %d%%", static_cast<int>(std::lround(next * 100.0f)));
-        ctx.dispatch(actions::ShowToast{toast, 1.2f});
+        auto const percent = std::lround(next * 100.0f);
+        ctx.dispatch(actions::ShowToast{
+            std::format("{}: {}%", "playback.refactorEditor.inspector.uiScale"_tr(), percent),
+            1.2f
+        });
     };
     if (input::KeyMap::pressed(EditorKeybind::IncreaseUiScale)) {
         stepUiScale(1);
@@ -1227,14 +1230,15 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
             ctx.uiMetrics.isTouch()
                 ? densityUiScaleTierFactor(core::ui::UiScaleTier::Auto)
                 : calculateReplayUIScale(core::ui::UiScaleTier::Auto, ImGui::GetIO().DisplaySize.y);
-        char toast[64]{};
-        std::snprintf(
-            toast,
-            sizeof(toast),
-            "UI Scale: Auto (%d%%)",
-            static_cast<int>(std::lround(autoScale * 100.0f))
-        );
-        ctx.dispatch(actions::ShowToast{toast, 1.2f});
+        ctx.dispatch(actions::ShowToast{
+            std::format(
+                "{}: {} ({}%)",
+                "playback.refactorEditor.inspector.uiScale"_tr(),
+                "playback.refactorEditor.inspector.uiScaleAuto"_tr(),
+                std::lround(autoScale * 100.0f)
+            ),
+            1.2f
+        });
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::TogglePlayback)) {

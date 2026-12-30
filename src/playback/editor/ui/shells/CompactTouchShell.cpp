@@ -308,8 +308,7 @@ void drawTransportCluster(
     bool                      allowInput,
     bool&                     repeatUsed,
     auto&                     stepRepeat,
-    bool                      previewPausePending,
-    bool*                     outAnyActive = nullptr
+    bool                      previewPausePending
 ) {
     struct StepDef {
         int         delta;
@@ -349,9 +348,6 @@ void drawTransportCluster(
         bool const   hovered = ImGui::IsItemHovered();
         bool const   active  = ImGui::IsItemActive();
         double const now     = ImGui::GetTime();
-        if (outAnyActive && active) {
-            *outAnyActive = true;
-        }
 
         if (enabled && ImGui::IsItemActivated()) {
             stepRepeat.delta             = def.delta;
@@ -385,9 +381,6 @@ void drawTransportCluster(
     if (drawGlowingPlayButton("##transport-play", playDiameter, ctx.state.paused, allowInput, s, playTip.c_str())
         && !previewPausePending) {
         ctx.submitAction({playback::state::EditorActionType::TogglePause});
-    }
-    if (outAnyActive && ImGui::IsItemActive()) {
-        *outAnyActive = true;
     }
     curX += playDiameter + gap;
 
@@ -524,8 +517,7 @@ void drawPreviewKeyframeCircleButton(
     int                       currentTick,
     bool                      exportActive,
     bool                      allowInput,
-    float                     s,
-    bool*                     outActive
+    float                     s
 ) {
     KeyframeActionState const kfState = resolveKeyframeAction(ctx, currentTick, exportActive);
     bool const                enabled = allowInput && (kfState.canUpdateAtTick || kfState.canAddAtTick);
@@ -542,9 +534,6 @@ void drawPreviewKeyframeCircleButton(
         bool const hovered = enabled && ImGui::IsItemHovered();
         bool const held    = enabled && ImGui::IsItemActive();
         ImGui::EndDisabled();
-        if (outActive && ImGui::IsItemActive()) {
-            *outActive = true;
-        }
         if (!tip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             widgets::itemTooltip(tip.c_str());
         }
@@ -587,9 +576,6 @@ void drawPreviewKeyframeCircleButton(
          .tooltip = tip.c_str()},
         s
     );
-    if (outActive && ImGui::IsItemActive()) {
-        *outActive = true;
-    }
     if (clicked) {
         dispatchKeyframeAction(ctx, kfState, currentTick);
     }
@@ -610,8 +596,7 @@ void drawPreviewTimelineWell(
     bool&                               scrubbingSlider,
     bool&                               panningScrollbar,
     float&                              scrollbarDragOffsetNorm,
-    int&                                lastObservedTick,
-    bool*                               outActive
+    int&                                lastObservedTick
 ) {
     ImGuiIO const& io     = ImGui::GetIO();
     ImVec2 const   winPos = ImGui::GetWindowPos();
@@ -650,9 +635,6 @@ void drawPreviewTimelineWell(
     ImGui::SetCursorPos(wellLocalPos);
     bool const clicked    = ImGui::InvisibleButton("##compact-preview-well", {wellW, wellH});
     bool const wellActive = allowInput && ImGui::IsItemActive();
-    if (outActive && wellActive) {
-        *outActive = true;
-    }
 
     auto const seekAtX = [&](float x) {
         float const norm = std::clamp((x - trackMinX) / trackW, 0.0f, 1.0f);
@@ -905,8 +887,7 @@ void drawPreviewZoomPill(
     int                                 totalTicks,
     bool                                allowInput,
     float                               s,
-    core::ui::CompactTimelineZoomModel& zoomModel,
-    bool*                               outActive
+    core::ui::CompactTimelineZoomModel& zoomModel
 ) {
     ImVec2 const winPos = ImGui::GetWindowPos();
     ImVec2 const pillMin{winPos.x + localPos.x, winPos.y + localPos.y};
@@ -938,9 +919,6 @@ void drawPreviewZoomPill(
         bool const hovered = enabled && ImGui::IsItemHovered();
         bool const held    = enabled && ImGui::IsItemActive();
         ImGui::EndDisabled();
-        if (outActive && ImGui::IsItemActive()) {
-            *outActive = true;
-        }
         if (tip && *tip != '\0' && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             widgets::itemTooltip(tip);
         }
@@ -1289,7 +1267,6 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         mStepRepeat              = {};
         mScrubbingSlider         = false;
         mPanningPreviewScrollbar = false;
-        mPreviewDockInteracting  = false;
     }
 
     bool escapeConsumed = false;
@@ -1349,7 +1326,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         float const       actionW   = 44.0f * s;
         float const       gap       = 4.0f * s;
         float const       divGap    = 6.0f * s;
-        float const       pillW     = padX + menuW + divGap * 4.0f + actionW * 4.0f + gap * 2.0f + btnY;
+        float const       pillW     = padX + menuW + divGap * 4.0f + actionW * 3.0f + gap + btnY;
 
         ImGui::SetNextWindowPos({pillX, pillY});
         ImGui::SetNextWindowSize({pillW, pillH});
@@ -1419,22 +1396,6 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         ImGui::SetCursorPos({curX, btnY});
         if (drawTimelineVisibilityButton(timelineHidden, actionW, s)) {
             ctx.dispatch(state::editor::actions::ToggleCompactTimelineHidden{});
-        }
-        curX += actionW + gap;
-
-        ImGui::SetCursorPos({curX, btnY});
-        if (compactButton(
-                "##tl-hide-ui",
-                nullptr,
-                {actionW, btnH},
-                {.style   = ButtonStyle::Flat,
-                 .enabled = !exportActive,
-                 .circle  = true,
-                 .icon    = ICON_HIDE,
-                 .tooltip = "Hide UI"},
-                s
-            )) {
-            ctx.submitAction({state::EditorActionType::ToggleEditorUi});
         }
         ImGui::End();
     }
@@ -1513,8 +1474,6 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             1.0f
         );
 
-        bool dockActive = false;
-
         // Row 1: Zoomable timeline well + right zoom capsule.
         float const padX      = 14.0f * s;
         float const zoomPillW = 104.0f * s;
@@ -1538,8 +1497,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             mScrubbingSlider,
             mPanningPreviewScrollbar,
             mScrollbarDragOffsetNorm,
-            mLastObservedTick,
-            &dockActive
+            mLastObservedTick
         );
 
         float const zoomPillX = padX + wellW + row1Gap;
@@ -1553,8 +1511,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             totalTicks,
             !popupOpen,
             s,
-            mPreviewZoom,
-            &dockActive
+            mPreviewZoom
         );
 
         // Row 2: Left tick chip | Center transport | Right icon-only action buttons.
@@ -1575,9 +1532,6 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
 
         ImGui::SetCursorPos({padX, tickChipY});
         drawTickChip(ctx, tickChipW, tickChipH, 20.0f * s, currentTick, totalTicks, s, !popupOpen);
-        if (ImGui::IsItemActive()) {
-            dockActive = true;
-        }
 
         float const leftEnd = padX + tickChipW;
         if ((transportX - leftEnd) >= 12.0f * s) {
@@ -1596,8 +1550,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             !popupOpen,
             repeatUsed,
             mStepRepeat,
-            previewPausePending,
-            &dockActive
+            previewPausePending
         );
 
         float const rightBtnSide = 44.0f * s;
@@ -1611,7 +1564,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         }
 
         ImGui::SetCursorPos({kfBtnX, rightBtnY});
-        drawPreviewKeyframeCircleButton(ctx, rightBtnSide, currentTick, exportActive, !popupOpen, s, &dockActive);
+        drawPreviewKeyframeCircleButton(ctx, rightBtnSide, currentTick, exportActive, !popupOpen, s);
 
         ImGui::SetCursorPos({multiBtnX, rightBtnY});
         std::string const multiTip = "playback.refactorEditor.compact.multitrack"_tr();
@@ -1629,14 +1582,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             mMultiTrackOpen = true;
             ctx.dispatch(state::editor::actions::SetCompactTimelineExpanded{true});
         }
-        if (ImGui::IsItemActive()) {
-            dockActive = true;
-        }
-
-        mPreviewDockInteracting = mScrubbingSlider || mPanningPreviewScrollbar || dockActive;
         ImGui::End();
-    } else {
-        mPreviewDockInteracting = false;
     }
 
     // 6. Full-width focused multi-track sheet (mMultiTrackOpen && !modalOpen && !tickInputOpen).
@@ -1688,7 +1634,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         float const topRound   = 12.0f * s;
         bool const  hasProject = ctx.state.project != nullptr;
 
-        std::string activeSceneName = "Scene";
+        std::string activeSceneName;
         if (hasProject) {
             for (auto const& sc : ctx.state.project->scenes) {
                 if (sc.id == ctx.state.project->activeSceneId) {
@@ -1697,6 +1643,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
                 }
             }
         }
+        if (activeSceneName.empty()) activeSceneName = "playback.refactorEditor.compactShell.scene"_tr();
         std::string const sceneBtnLabel = activeSceneName + " " ICON_CHEVRON_DOWN;
         float const       sceneW =
             std::clamp(ImGui::CalcTextSize(sceneBtnLabel.c_str()).x + 28.0f * s, 92.0f * s, 160.0f * s);
@@ -1859,10 +1806,9 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
                 }
             } else {
                 if (!mOverviewDragged) {
-                    mOverviewZoomTier = (mOverviewZoomTier == 1) ? 2 : (mOverviewZoomTier == 2) ? 4 : 1;
+                    mOverviewZoomSteps = (mOverviewZoomSteps + 1) % 3;
                     panels.timeline.resetZoom();
-                    if (mOverviewZoomTier >= 2) panels.timeline.zoomIn();
-                    if (mOverviewZoomTier >= 4) panels.timeline.zoomIn();
+                    for (int i = 0; i < mOverviewZoomSteps; ++i) panels.timeline.zoomIn();
                 }
                 mScrubbingOverview = false;
             }
@@ -1886,7 +1832,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         dl->AddLine({ovCurX, ovMin.y + 2.0f}, {ovCurX, ovMax.y - 2.0f}, kPlayheadWhite, 2.0f * s);
 
         char zoomTag[16]{};
-        std::snprintf(zoomTag, sizeof(zoomTag), "%dx", mOverviewZoomTier);
+        std::snprintf(zoomTag, sizeof(zoomTag), "%.2fx", panels.timeline.zoomScale());
         ImVec2 const zSz = ImGui::CalcTextSize(zoomTag);
         dl->AddText({ovMax.x - zSz.x - 10.0f * s, (ovMin.y + ovMax.y - zSz.y) * 0.5f}, theme::kTextDim, zoomTag);
 

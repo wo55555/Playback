@@ -1250,6 +1250,7 @@
                 "properties": "属性",
                 "export": "导出",
                 "settings": "设置",
+                "scene": "场景",
                 "showTimeline": "显示时间轴",
                 "hideTimeline": "隐藏时间轴",
                 "addKeyframe": "添加关键帧",
@@ -1392,6 +1393,8 @@
         "hud": {
             "recordStartFailed": "无法开始录制",
             "openingReplay": "正在打开回放世界…",
+            "closingReplay": "正在关闭回放世界…",
+            "showUi": "显示界面",
             "replays": "回放",
             "editor": "编辑器",
             "rec": "录制"

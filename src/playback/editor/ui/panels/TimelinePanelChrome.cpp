@@ -1564,7 +1564,7 @@ void TimelinePanel::drawSceneTabs(EditorFrameContext const& ctx, Layout const& l
             std::round(metrics::font() * 0.86f),
             fitHovered ? theme::kIconHighlight : theme::kIconInactive
         );
-        widgets::itemTooltip("重置缩放");
+        widgets::itemTooltip("playback.refactorEditor.timeline.zoomReset"_tr().c_str());
     }
     float const remainW      = summaryRight - addEndX;
     if (remainW >= 140.0f * uiScale) {

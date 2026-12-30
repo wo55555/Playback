@@ -1,6 +1,7 @@
 #include "playback/core/replay/WorldSync.h"
 
 #include "playback/core/events/LifecycleBus.h"
+#include "playback/core/i18n/I18n.h"
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/SimulationModePolicy.h"
 #include "playback/io/ReplayPackArchive.h"
@@ -426,8 +427,8 @@ ReplayWorldState WorldSync::worldState() const {
                && !mBootstrap;
     state.dimensionTransitionPending = isDimensionTransitionPending();
     state.transitioning              = state.active && (!state.ready || state.dimensionTransitionPending);
-    if (current == Phase::Launching) state.statusBanner = "Opening replay world...";
-    if (closing) state.statusBanner = "Closing replay world...";
+    if (current == Phase::Launching) state.statusBanner = i18n::tr("android.hud.openingReplay");
+    if (closing) state.statusBanner = i18n::tr("android.hud.closingReplay");
     return state;
 }
 
