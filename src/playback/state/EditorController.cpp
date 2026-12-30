@@ -392,6 +392,7 @@ void EditorController::tick(bool hudVisible) {
         case EditorActionType::StopReplay: {
             bool const shouldReopen  = session.isActive() && !session.isLiveSession();
             mResumePlaybackAfterSeek = false;
+            mPreviewFreeView         = false;
             mPreExportTick.reset();
             clearExportBatch();
             mExport.cancelExport();
@@ -809,6 +810,7 @@ void EditorController::tick(bool hudVisible) {
 
     advanceExportBatchIfNeeded();
     if (!session.isActive()) {
+        if (!session.hasPendingReload()) mPreviewFreeView = false;
         mPreExportTick.reset();
         auto const clientState = session.host().clientSession().sessionState();
         if (mPendingReopenBrowser && !session.isReplayWorldTransitioning() && !clientState.inWorld

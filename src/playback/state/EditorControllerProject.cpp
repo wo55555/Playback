@@ -56,6 +56,7 @@ void EditorController::ensureProject(int totalTicks, std::string_view replayPath
     mCommandStack.clear();
     mLastHistoryEvent = {};
     mPreviewCameraId.reset();
+    mPreviewFreeView   = false;
     mProjectTotalTicks = totalTicks;
     loadProjectForReplay(replayPath);
     mCommandStack.markSaved();

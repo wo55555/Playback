@@ -1048,13 +1048,13 @@ LL_TYPE_STATIC_HOOK(
     auto lease = handHooks().tryEnter();
     if (!lease) return origin(client);
     bool const installed = isReplayFirstPersonHandsInstalled();
-    if (!installed) {
+    if (!installed || !platform::windows::mc::simulationMode().joined) {
         origin(client);
         return;
     }
     auto&       ctx                  = game::activeContext();
     auto const  view                 = ctx.presentation.load();
-    bool const  following            = isReplaySubjectFollowed();
+    bool const  following            = view && view->observer.followActive;
     auto* const editorContext        = ctx.editorContext;
     bool const  cameraOverrideActive = view && view->camera.mode != game::CameraMode::NativeFree;
     bool const  freeView             = editorContext && editorContext->previewFlags().previewFreeView;

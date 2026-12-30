@@ -1994,7 +1994,7 @@ void AndroidGameRuntime::HookOwner::togglePerspectiveDetour(void* client) {
     DetourDepthGuard guard(rt.mActiveDetours);
     auto orig = reinterpret_cast<decltype(&togglePerspectiveDetour)>(loadOrigPtr(rt.mHookOwner->origTogglePerspective));
     if (!orig) return;
-    if (!rt.isStopping()) {
+    if (!rt.isStopping() && rt.mReplayWorldJoined.load(std::memory_order_acquire)) {
         auto const state                   = presentationHooks.overlayFollow.load(std::memory_order_acquire);
         bool const cameraOverrideActive    = rt.mCameraOverrideActive.load(std::memory_order_acquire);
         bool const exportActive            = exporting::isExportActivityActive();
